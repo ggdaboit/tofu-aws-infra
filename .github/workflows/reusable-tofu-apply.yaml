@@ -1,0 +1,115 @@
+name: Reusable Tofu Apply
+
+on:
+  workflow_call:
+    inputs:
+      matrix-data:
+        required: true
+        type: string
+      job-name-prefix:
+        required: true
+        type: string
+      concurrency-suffix:
+        required: true
+        type: string
+    secrets:
+      GH_APP_ID:
+        description: The GitHub App ID used to generate tokens.
+        required: true
+      GH_APP_INSTALLATION_ID:
+        description: The GitHub App installation ID used to generate tokens.
+        required: true
+      GH_APP_PRIVATE_KEY:
+        description: The private key for the GitHub App used to generate tokens.
+        required: true
+      ARGOCD_ADDONS_REPO_CREDS_APP_ID:
+        description: The GitHub App ID used to authenticate ArgoCD to GitHub.
+        required: true
+      ARGOCD_ADDONS_REPO_CREDS_APP_INSTALLATION_ID:
+        description: The GitHub App installation ID used to authenticate ArgoCD to GitHub.
+        required: true
+      ARGOCD_ADDONS_REPO_CREDS_PRIVATE_KEY:
+        description: The GitHub App Private Key used to authenticate ArgoCD to GitHub.
+        required: true
+
+jobs:
+  tofu-apply:
+    name: ${{ inputs.job-name-prefix }} - ${{ matrix.directory.directory }}
+    runs-on: [self-hosted, linux, x64, ubuntu-2404]
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: ${{ fromJson(inputs.matrix-data != '' && inputs.matrix-data || '[]') }}
+    concurrency:
+      group: tf-${{ matrix.directory.account }}-${{ matrix.directory.region }}-${{ inputs.concurrency-suffix }}-${{ matrix.directory.sanitized_dir }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: 🛎️ Checkout PR Code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: 🔑 AWS Login via OIDC
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: arn:aws:iam::${{ matrix.directory.account }}:role/github-oidc
+          role-session-name: GitHubTofu-${{ github.run_id }}
+          role-duration-seconds: 14400
+          aws-region: ${{ matrix.directory.region }}
+
+      - name: 🛡️ Get GitHub App Token
+        id: get_token
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2
+        with:
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Setup OpenTofu
+        uses: ./.github/actions/setup-opentofu
+        with:
+          github_token: ${{ steps.get_token.outputs.token }}
+
+      - name: 🔑 Configure git for private modules
+        run: |
+          git config --global url."https://x-access-token:${{ steps.get_token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+
+      - name: 🔨 Execute Tofu Apply
+        id: tofu-apply
+        env:
+          TF_VAR_gh_app_id: ${{ secrets.GH_APP_ID }}
+          TF_VAR_gh_app_installation_id: ${{ secrets.GH_APP_INSTALLATION_ID }}
+          TF_VAR_gh_app_private_key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          TF_VAR_argocd_addons_repo_creds_app_id: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_APP_ID }}
+          TF_VAR_argocd_addons_repo_creds_app_installation_id: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_APP_INSTALLATION_ID }}
+          TF_VAR_argocd_addons_repo_creds_private_key: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_PRIVATE_KEY }}
+        run: |
+          set -eo pipefail
+          DIR="${{ matrix.directory.directory }}"
+          
+          printf "\n"
+          printf '%*s\n' 180 '' | tr ' ' '#'
+          echo "📂 Processing $DIR (Priority: ${{ matrix.directory.priority }})"
+          printf '%*s\n' 180 '' | tr ' ' '#'
+          printf "\n"
+
+          cd "$DIR"
+
+          # Initialize Tofu
+          tofu init -input=false -no-color || echo "⚠️ Init failed in $DIR"
+          
+          # Validate configuration
+          tofu validate -no-color || echo "⚠️ Validation failed in $DIR"
+
+          # Execute apply
+          tofu apply -auto-approve -input=false -no-color || {
+            echo "❌ Apply failed in $DIR"
+            exit 1
+          }

@@ -1,0 +1,79 @@
+name: 🚀 Tofu Plan
+
+on:
+  pull_request:
+    paths:
+      - '**.tf'
+      - '**.tfbkp'
+      - '**.tfvars'
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  discover-environments:
+    uses: ./.github/workflows/reusable-discover-environments.yaml
+    with:
+      ref: ${{ github.head_ref }}  # Important for PR checkouts
+          
+  tf-plan-core-infra-global:
+    uses: ./.github/workflows/reusable-tofu-plan.yaml
+    needs: [discover-environments]
+    if: ${{ !failure() && needs.discover-environments.outputs.global-matrix != '[]' }}
+    with:
+      matrix-data: ${{ needs.discover-environments.outputs.global-matrix }}
+      job-name-prefix: '🌍 Core-Infra Global'
+      concurrency-suffix: 'global'
+    secrets: inherit
+
+  tf-plan-core-infra-regional:
+    uses: ./.github/workflows/reusable-tofu-plan.yaml
+    needs: [discover-environments, tf-plan-core-infra-global]
+    if: ${{ !failure() && needs.discover-environments.outputs.regional-matrix != '[]' }}
+    with:
+      matrix-data: ${{ needs.discover-environments.outputs.regional-matrix }}
+      job-name-prefix: '🗺️ Core-Infra Regional'
+      concurrency-suffix: 'regional'
+    secrets: inherit
+
+  tf-plan-core-infra-vpc-scoped:
+    uses: ./.github/workflows/reusable-tofu-plan.yaml
+    needs: [discover-environments, tf-plan-core-infra-regional]
+    if: ${{ !failure() && needs.discover-environments.outputs.vpc-scoped-matrix != '[]' }}
+    with:
+      matrix-data: ${{ needs.discover-environments.outputs.vpc-scoped-matrix }}
+      job-name-prefix: '🏗️ Core-Infra VPC Scoped'
+      concurrency-suffix: 'vpc-scoped'
+    secrets: inherit
+
+  tf-plan-app-shared-env:
+    uses: ./.github/workflows/reusable-tofu-plan.yaml
+    needs: [discover-environments, tf-plan-core-infra-vpc-scoped]
+    if: ${{ !failure() && needs.discover-environments.outputs.app-shared-env-matrix != '[]' }}
+    with:
+      matrix-data: ${{ needs.discover-environments.outputs.app-shared-env-matrix }}
+      job-name-prefix: '🤝 App Shared Env'
+      concurrency-suffix: 'app-shared'
+    secrets: inherit
+
+  tf-plan-app-other-env:
+    uses: ./.github/workflows/reusable-tofu-plan.yaml
+    needs: [discover-environments, tf-plan-app-shared-env]
+    if: ${{ !failure() && needs.discover-environments.outputs.app-other-env-matrix != '[]' }}
+    with:
+      matrix-data: ${{ needs.discover-environments.outputs.app-other-env-matrix }}
+      job-name-prefix: '📦 App Other Env'
+      concurrency-suffix: 'app-other'
+    secrets: inherit
+
+  tf-plan-other-env:
+    uses: ./.github/workflows/reusable-tofu-plan.yaml
+    needs: [discover-environments, tf-plan-app-other-env]
+    if: ${{ !failure() && needs.discover-environments.outputs.other-matrix != '[]' }}
+    with:
+      matrix-data: ${{ needs.discover-environments.outputs.other-matrix }}
+      job-name-prefix: '📦 Other Envs'
+      concurrency-suffix: 'other'
+    secrets: inherit

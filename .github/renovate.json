@@ -1,0 +1,49 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "gitAuthor": "Renovate Bot <bot@renovateapp.com>",
+  "extends": ["config:recommended"],
+  "baseBranches": ["main"],
+  "dependencyDashboard": false,
+  "prHourlyLimit": 10,
+  "forkProcessing": "disabled",
+  "labels": ["dependencies"],
+  "terraform": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "description": "Group tofu-aws modules",
+      "groupName": "tofu-aws-modules",
+      "matchPackageNames": [
+        "/.*ggdaboit\\/tofu-aws-modules.*/"
+      ]
+    },
+    {
+      "description": "Group Terraform providers",
+      "groupName": "terraform-providers",
+      "matchPackageNames": ["hashicorp/{/,}**"]
+    },
+    {
+      "description": "Group GitHub Actions",
+      "groupName": "github-actions",
+      "matchManagers": ["github-actions"],
+      "pinDigests": true
+    },
+    {
+      "description": "Group Terraform Registry modules",
+      "groupName": "terraform-registry-modules",
+      "matchPackagePatterns": ["^terraform-aws-modules/"]
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/\\.tf$/", "/\\.tfvars$/"],
+      "matchStrings": [
+        "source\\s*=\\s*\"git::https://github.com/(?<depName>ggdaboit/tofu-aws-modules)(?:\\.git)?//[^\\\"]+\\?ref=(?<currentValue>[^\"]+)\""
+      ],
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    }
+  ]
+}

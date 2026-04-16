@@ -1,0 +1,185 @@
+name: Reusable Environment Discovery
+
+on:
+  workflow_call:
+
+    inputs:
+      ref:
+        description: 'Git ref to checkout'
+        required: false
+        type: string
+
+    outputs:
+      global-matrix:
+        description: "Global infrastructure matrix"
+        value: ${{ jobs.discover-environments.outputs.global-matrix }}
+      regional-matrix:
+        description: "Regional infrastructure matrix"
+        value: ${{ jobs.discover-environments.outputs.regional-matrix }}
+      vpc-scoped-matrix:
+        description: "VPC Scoped matrix"
+        value: ${{ jobs.discover-environments.outputs.vpc-scoped-matrix }}
+      app-shared-env-matrix:
+        description: "App shared env matrix"
+        value: ${{ jobs.discover-environments.outputs.app-shared-env-matrix }}
+      app-other-env-matrix:
+        description: "App other env matrix"
+        value: ${{ jobs.discover-environments.outputs.app-other-env-matrix }}
+      other-matrix:
+        description: "Other environments matrix"
+        value: ${{ jobs.discover-environments.outputs.other-matrix }}
+
+jobs:
+  discover-environments:
+    name: 🔍 Discover AWS Environments
+    runs-on: [self-hosted, linux, x64, ubuntu-2404]
+    outputs:
+      global-matrix: ${{ steps.environment-matrix.outputs.global_matrix }}
+      regional-matrix: ${{ steps.environment-matrix.outputs.regional_matrix }}
+      vpc-scoped-matrix: ${{ steps.environment-matrix.outputs.vpc_scoped_matrix }}
+      app-shared-env-matrix: ${{ steps.environment-matrix.outputs.app_shared_env_matrix }}
+      app-other-env-matrix: ${{ steps.environment-matrix.outputs.app_other_env_matrix }}
+      other-matrix: ${{ steps.environment-matrix.outputs.other_matrix }}
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    steps:
+      - name: 🛎️ Checkout Code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          token: ${{ github.token }}
+
+      - name: 📄 Find Modified Directories
+        id: changed-files
+        uses: tj-actions/changed-files@24d32ffd492484c1d75e0c0b894501ddb9d30d62 # v47
+        with:
+          files: |
+            **.tf
+            **.tfbkp
+            **.tfvars
+
+      - name: 🛠️ Build Priority Matrices
+        id: environment-matrix
+        run: |
+          # Initialize matrices as empty arrays
+          declare -g GLOBAL_MATRIX="[]"
+          declare -g REGIONAL_MATRIX="[]"
+          declare -g VPC_SCOPED_MATRIX="[]"
+          declare -g APP_SHARED_ENV_MATRIX="[]"
+          declare -g APP_OTHER_ENV_MATRIX="[]"
+          declare -g OTHER_MATRIX="[]"
+          
+          # Only process if there are changes
+          if [ "${{ steps.changed-files.outputs.any_changed }}" = "true" ]; then
+            DIRS=$(echo "${{ steps.changed-files.outputs.all_changed_files }}" | xargs -n1 dirname | sort -u)
+          
+            for DIR in $DIRS; do
+              TFVARS="$DIR/terraform.tfvars"
+              if [ -f "$TFVARS" ]; then
+                echo "🔍 Processing directory: $DIR"
+                
+                # Clean and extract values
+                CLEAN_TFVARS=$(sed -e 's/\r//g' -e 's/#.*//' "$TFVARS")
+
+                # Sanitize directory name for JSON
+                SANITIZED_DIR=$(echo "$DIR" | sed 's/\//-/g')  # Replace slashes with dashes
+                
+                ACCOUNT=$(echo "$CLEAN_TFVARS" | grep -E '^\s*aws_account_id\s*=' | cut -d'=' -f2 | tr -d ' "\n\r' | xargs)
+                REGION=$(echo "$CLEAN_TFVARS" | grep -E '^\s*aws_region\s*=' | cut -d'=' -f2 | tr -d ' "\n\r' | xargs)
+
+                #echo "Extracted values: Account='$ACCOUNT', Region='$REGION'"
+                
+                # Exit immediately if either variable is empty
+                if [[ -z "$ACCOUNT" || -z "$REGION" ]]; then
+                  echo "❌ Error: Missing required AWS variables in terraform.tfvars (aws_account_id or aws_region). Exiting."
+                  exit 1
+                fi
+                
+                # Validate account format (12 digits)
+                if [[ ! "$ACCOUNT" =~ ^[0-9]{12}$ ]]; then
+                  echo "⚠️ Invalid AWS account format: '$ACCOUNT'"
+                  continue
+                fi
+                
+                # Validate region format (aws-region pattern)
+                if [[ ! "$REGION" =~ ^[a-z]+-[a-z]+-[0-9]+$ ]]; then
+                  echo "⚠️ Invalid AWS region format: '$REGION'"
+                  continue
+                fi
+
+                # Determine priority
+                if [[ "$DIR" == *"global"* ]]; then
+                  PRIORITY=1
+                  TARGET_MATRIX="GLOBAL_MATRIX"
+                elif [[ "$DIR" == *"regional"* ]]; then
+                  PRIORITY=2
+                  TARGET_MATRIX="REGIONAL_MATRIX"
+                elif [[ "$DIR" == *"vpc-scoped"* ]]; then
+                  PRIORITY=3
+                  TARGET_MATRIX="VPC_SCOPED_MATRIX"
+                elif [[ "$DIR" == *"app/shared"* ]]; then
+                  PRIORITY=4
+                  TARGET_MATRIX="APP_SHARED_ENV_MATRIX"
+                elif [[ "$DIR" == *"app/"* ]]; then
+                  PRIORITY=5
+                  TARGET_MATRIX="APP_OTHER_ENV_MATRIX"
+                else
+                  PRIORITY=6
+                  TARGET_MATRIX="OTHER_MATRIX"
+                fi
+
+                # Add to appropriate matrix
+                declare -n MATRIX_REF=$TARGET_MATRIX
+                MATRIX_REF=$(echo "$MATRIX_REF" | jq \
+                  --arg acc "$ACCOUNT" \
+                  --arg reg "$REGION" \
+                  --arg dir "$DIR" \
+                  --arg sanitized "$SANITIZED_DIR" \
+                  --argjson prio "$PRIORITY" '
+                  . + [{
+                    account: $acc,
+                    region: $reg,
+                    directory: $dir,
+                    sanitized_dir: $sanitized,
+                    priority: $prio
+                  }]
+                ')
+              fi
+            done
+          fi
+
+          # Output all matrices to the screen
+          echo
+          echo "🔹 Global Matrix:"
+          echo "$GLOBAL_MATRIX" | jq
+          echo
+
+          echo "🔹 Regional Matrix:"
+          echo "$REGIONAL_MATRIX" | jq
+          echo
+
+          echo "🔹 VPC Scoped Matrix:"
+          echo "$VPC_SCOPED_MATRIX" | jq
+          echo
+
+          echo "🔹 App Shared Env Matrix:"
+          echo "$APP_SHARED_ENV_MATRIX" | jq
+          echo
+
+          echo "🔹 App Other Env Matrix:"
+          echo "$APP_OTHER_ENV_MATRIX" | jq
+          echo
+
+          echo "🔹 Other Matrix:"
+          echo "$OTHER_MATRIX" | jq
+          echo
+
+          # Export all matrices to GITHUB_OUTPUT
+          echo "global_matrix=$(echo -n "$GLOBAL_MATRIX" | jq -c)" >> "$GITHUB_OUTPUT"
+          echo "regional_matrix=$(echo -n "$REGIONAL_MATRIX" | jq -c)" >> "$GITHUB_OUTPUT"
+          echo "vpc_scoped_matrix=$(echo -n "$VPC_SCOPED_MATRIX" | jq -c)" >> "$GITHUB_OUTPUT"
+          echo "app_shared_env_matrix=$(echo -n "$APP_SHARED_ENV_MATRIX" | jq -c)" >> "$GITHUB_OUTPUT"
+          echo "app_other_env_matrix=$(echo -n "$APP_OTHER_ENV_MATRIX" | jq -c)" >> "$GITHUB_OUTPUT"
+          echo "other_matrix=$(echo -n "$OTHER_MATRIX" | jq -c)" >> "$GITHUB_OUTPUT"
