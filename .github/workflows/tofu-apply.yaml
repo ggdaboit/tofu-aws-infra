@@ -1,13 +1,16 @@
 name: 🚀 Tofu Apply
 
+# Disabled: replaced by /apply command in tofu-commands.yaml
+# To re-enable, uncomment the push trigger below.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - '**.tf'
-      - '**.tfbkp'
-      - '**.tfvars'
+  workflow_dispatch: {}
+  # push:
+  #   branches:
+  #     - main
+  #   paths:
+  #     - '**.tf'
+  #     - '**.tfbkp'
+  #     - '**.tfvars'
 
 permissions:
   id-token: write

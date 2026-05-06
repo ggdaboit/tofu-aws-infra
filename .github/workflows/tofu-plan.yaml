@@ -1,11 +1,14 @@
 name: 🚀 Tofu Plan
 
+# Disabled: replaced by /plan command in tofu-commands.yaml
+# To re-enable, uncomment the pull_request trigger below.
 on:
-  pull_request:
-    paths:
-      - '**.tf'
-      - '**.tfbkp'
-      - '**.tfvars'
+  workflow_dispatch: {}
+  # pull_request:
+  #   paths:
+  #     - '**.tf'
+  #     - '**.tfbkp'
+  #     - '**.tfvars'
 
 permissions:
   id-token: write
