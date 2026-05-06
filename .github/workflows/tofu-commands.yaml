@@ -1,0 +1,1017 @@
+name: 🤖 Tofu Commands
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - '**/*.tf'
+      - '**/*.tfvars'
+      - '**/*.tfbkp'
+      - '*.tf'
+      - '*.tfvars'
+  issue_comment:
+    types: [created]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Post instructions when a PR is opened or updated with .tf/.tfvars changes
+  # ─────────────────────────────────────────────────────────────────────────────
+  instructions:
+    name: 📋 PR Instructions
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: 🛎️ Checkout PR Branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ github.head_ref }}
+          fetch-depth: 0
+
+      - name: 🔍 Detect Change Type
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Get changed files
+          CHANGED_FILES=$(gh pr diff "${{ github.event.pull_request.number }}" --name-only | grep -E '\.(tf|tfvars|tfbkp)$' || true)
+
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+          # Detect new environments (new directories with terraform.tfvars)
+          NEW_ENVS=""
+          EXISTING_ENVS=""
+
+          DIRS=$(echo "$CHANGED_FILES" | xargs -n1 dirname | sort -u)
+          for DIR in $DIRS; do
+            # Check if this directory exists on the default branch
+            if git show "origin/${{ github.event.pull_request.base.ref }}:${DIR}/terraform.tfvars" &>/dev/null 2>&1; then
+              EXISTING_ENVS="${EXISTING_ENVS}\n- \`${DIR}\`"
+            else
+              NEW_ENVS="${NEW_ENVS}\n- \`${DIR}\`"
+            fi
+          done
+
+          if [ -n "$NEW_ENVS" ]; then
+            echo "is_new_env=true" >> "$GITHUB_OUTPUT"
+            echo "new_envs<<EOF" >> "$GITHUB_OUTPUT"
+            echo -e "$NEW_ENVS" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_new_env=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "$EXISTING_ENVS" ]; then
+            echo "existing_envs<<EOF" >> "$GITHUB_OUTPUT"
+            echo -e "$EXISTING_ENVS" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 📝 Post PR Instructions
+        if: steps.detect.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_NEW_ENV: ${{ steps.detect.outputs.is_new_env }}
+          NEW_ENVS: ${{ steps.detect.outputs.new_envs }}
+          EXISTING_ENVS: ${{ steps.detect.outputs.existing_envs }}
+        run: |
+          MARKER="## 🤖 Tofu Commands — Instruções"
+
+          # Build the instructions comment to file
+          {
+            echo "$MARKER"
+            echo ""
+            echo "Olá @${{ github.event.pull_request.user.login }}! Detectamos alterações em arquivos de infraestrutura neste PR."
+            echo ""
+
+            if [ "$IS_NEW_ENV" = "true" ]; then
+              echo "### 🆕 Novos environments detectados"
+              echo "${NEW_ENVS}"
+              echo ""
+              echo "> [!Important]"
+              echo "> Para **criação de novos environments**, é necessária a aprovação de um admin (CODEOWNERS) antes de executar o \`/apply\`."
+              echo "> Um admin deve comentar \`/approve\` para liberar o apply."
+              echo ""
+            fi
+
+            if [ -n "$EXISTING_ENVS" ]; then
+              echo "### ✏️ Environments existentes modificados"
+              echo "${EXISTING_ENVS}"
+              echo ""
+              echo "> [!Note]"
+              echo "> Para edições em environments existentes, você pode executar \`/plan\` imediatamente."
+              echo "> Para executar \`/apply\`, é necessário que um admin comente \`/approve\` primeiro."
+              echo ""
+            fi
+
+            echo "### 📖 Comandos disponíveis"
+            echo ""
+            echo "| Comando | Descrição | Permissão |"
+            echo "|---------|-----------|-----------|"
+            echo "| \`/plan\` | Executa \`tofu plan\` em todos os diretórios alterados | Qualquer colaborador |"
+            echo "| \`/plan <diretório>\` | Executa \`tofu plan\` em um diretório específico | Qualquer colaborador |"
+            echo "| \`/approve\` | Aprova o PR para execução do \`/apply\` | Apenas admins (CODEOWNERS) |"
+            echo "| \`/apply\` | Executa \`tofu apply\` em todos os diretórios alterados | Requer \`/approve\` prévio |"
+            echo "| \`/apply <diretório>\` | Executa \`tofu apply\` em um diretório específico | Requer \`/approve\` prévio |"
+            echo ""
+            echo "### 🔄 Fluxo de trabalho"
+            echo ""
+            echo "1. Abra o PR com as alterações de infraestrutura"
+            echo "2. Execute \`/plan\` para validar as mudanças"
+            echo "3. Solicite \`/approve\` de um admin (CODEOWNERS)"
+            echo "4. Execute \`/apply\` após a aprovação"
+            echo "5. Se ocorrer erro, corrija o código, faça commit, solicite novo \`/approve\` e execute \`/apply\` novamente"
+            echo "6. Após o \`/apply\` concluir com sucesso, **faça merge do PR na main** para manter os dados consistentes"
+            echo ""
+            echo "> [!Important]"
+            echo "> Após a execução bem-sucedida do \`/apply\`, é **mandatório** mergear este PR na \`main\` para que o estado do código reflita o que foi aplicado na infraestrutura."
+          } > /tmp/instructions-body.md
+
+      - name: 🔍 Find Instructions Comment
+        if: steps.detect.outputs.has_changes == 'true'
+        uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
+        id: find-instructions
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          comment-author: 'github-actions[bot]'
+          body-includes: '🤖 Tofu Commands — Instruções'
+
+      - name: 📝 Post Instructions Comment
+        if: steps.detect.outputs.has_changes == 'true'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          comment-id: ${{ steps.find-instructions.outputs.comment-id }}
+          body-path: /tmp/instructions-body.md
+          edit-mode: replace
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Parse the command from the PR comment
+  # ─────────────────────────────────────────────────────────────────────────────
+  parse-command:
+    name: 🔍 Parse Command
+    if: >
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      (startsWith(github.event.comment.body, '/plan') ||
+       startsWith(github.event.comment.body, '/apply') ||
+       startsWith(github.event.comment.body, '/approve'))
+    runs-on: ubuntu-latest
+    outputs:
+      command: ${{ steps.parse.outputs.command }}
+      directory: ${{ steps.parse.outputs.directory }}
+      has_approve: ${{ steps.parse.outputs.has_approve }}
+      pr_number: ${{ github.event.issue.number }}
+      pr_branch: ${{ steps.pr-info.outputs.branch }}
+      is_authorized: ${{ steps.auth-check.outputs.authorized }}
+      is_admin: ${{ steps.admin-check.outputs.access_granted }}
+    steps:
+      - name: 🛎️ Checkout Code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: 📝 Parse Command
+        id: parse
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          # Detect all commands present in the comment
+          HAS_APPROVE=$(echo "$COMMENT_BODY" | grep -cE '(^|\s)/approve(\s|$)' || true)
+          HAS_APPLY=$(echo "$COMMENT_BODY" | grep -cE '(^|\s)/apply(\s|$)' || true)
+          HAS_PLAN=$(echo "$COMMENT_BODY" | grep -cE '(^|\s)/plan(\s|$)' || true)
+
+          # Determine effective command (priority: apply > plan > approve)
+          if [ "$HAS_APPLY" -gt 0 ]; then
+            COMMAND="apply"
+            # Extract directory from /apply <dir> if present
+            DIRECTORY=$(echo "$COMMENT_BODY" | grep -oE '/apply\s+\S+' | head -1 | awk '{print $2}' || true)
+          elif [ "$HAS_PLAN" -gt 0 ]; then
+            COMMAND="plan"
+            DIRECTORY=$(echo "$COMMENT_BODY" | grep -oE '/plan\s+\S+' | head -1 | awk '{print $2}' || true)
+          elif [ "$HAS_APPROVE" -gt 0 ]; then
+            COMMAND="approve"
+            DIRECTORY=""
+          else
+            echo "❌ Nenhum comando válido encontrado"
+            exit 1
+          fi
+
+          echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
+          echo "directory=$DIRECTORY" >> "$GITHUB_OUTPUT"
+          echo "has_approve=$( [ "$HAS_APPROVE" -gt 0 ] && echo true || echo false )" >> "$GITHUB_OUTPUT"
+          echo "🔹 Comando efetivo: $COMMAND"
+          echo "🔹 Diretório: $DIRECTORY"
+          echo "🔹 Contém /approve: $( [ "$HAS_APPROVE" -gt 0 ] && echo sim || echo não )"
+
+      - name: 🔎 Get PR Info
+        id: pr-info
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_BRANCH=$(gh pr view ${{ github.event.issue.number }} --json headRefName -q .headRefName)
+          echo "branch=$PR_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "🔹 PR Branch: $PR_BRANCH"
+
+      - name: 🛡️ Check Admin Permissions
+        id: admin-check
+        uses: ./.github/actions/check-permissions
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          environment_name: tofu-commands
+          fail_on_error: 'false'
+
+      - name: 🛡️ Authorization Check
+        id: auth-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_APPROVE: ${{ steps.parse.outputs.has_approve }}
+        run: |
+          COMMAND="${{ steps.parse.outputs.command }}"
+          IS_ADMIN="${{ steps.admin-check.outputs.access_granted }}"
+
+          # If comment contains /approve and user is admin, add label inline
+          if [ "$HAS_APPROVE" = "true" ] && [ "$IS_ADMIN" = "true" ]; then
+            gh pr edit ${{ github.event.issue.number }} --add-label "apply-approved"
+            echo "✅ /approve executado inline (label apply-approved adicionada)"
+          fi
+
+          # /plan é permitido para todos
+          if [ "$COMMAND" = "plan" ]; then
+            echo "authorized=true" >> "$GITHUB_OUTPUT"
+            echo "✅ /plan é permitido para todos os colaboradores"
+            exit 0
+          fi
+
+          # /approve sozinho requer admin
+          if [ "$COMMAND" = "approve" ]; then
+            if [ "$IS_ADMIN" = "true" ]; then
+              echo "authorized=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "authorized=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          # /apply requer label apply-approved OU /approve inline (admin)
+          if [ "$COMMAND" = "apply" ]; then
+            if [ "$HAS_APPROVE" = "true" ] && [ "$IS_ADMIN" = "true" ]; then
+              echo "authorized=true" >> "$GITHUB_OUTPUT"
+              echo "✅ /apply autorizado via /approve inline (admin)"
+              exit 0
+            fi
+
+            HAS_LABEL=$(gh pr view ${{ github.event.issue.number }} --json labels -q '.labels[].name' | grep -c "apply-approved" || true)
+            if [ "$HAS_LABEL" -gt 0 ]; then
+              echo "authorized=true" >> "$GITHUB_OUTPUT"
+              echo "✅ /apply autorizado (label apply-approved presente)"
+            else
+              echo "authorized=false" >> "$GITHUB_OUTPUT"
+              echo "❌ /apply negado (label apply-approved ausente e sem /approve inline)"
+            fi
+            exit 0
+          fi
+
+          echo "authorized=false" >> "$GITHUB_OUTPUT"
+
+      - name: 👀 React to Command
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            --method POST \
+            "/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content="eyes"
+
+      - name: 🔗 Post Run Tracking Comment
+        if: steps.parse.outputs.command == 'plan' || steps.parse.outputs.command == 'apply'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          body: |
+            🚀 O comando `/${{ steps.parse.outputs.command }}`${{ steps.parse.outputs.has_approve == 'true' && ' (com /approve inline)' || '' }} foi recebido. Acompanhe a execução [aqui](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+          edit-mode: replace
+
+      - name: ✅ Post Inline Approve Confirmation
+        if: steps.parse.outputs.has_approve == 'true' && steps.parse.outputs.command != 'approve' && steps.admin-check.outputs.access_granted == 'true'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          body: |
+            ✅ **PR Aprovado** por @${{ github.event.comment.user.login }} (inline com `/${{ steps.parse.outputs.command }}`)
+
+            O `/${{ steps.parse.outputs.command }}` será executado em seguida.
+
+            > [!Note]
+            > Após um `/apply` com erro ou novo commit, será necessário solicitar um novo `/approve`.
+          edit-mode: replace
+
+      - name: ⛔ Deny Unauthorized /approve
+        if: steps.parse.outputs.has_approve == 'true' && steps.parse.outputs.command == 'approve' && steps.admin-check.outputs.access_granted != 'true'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          body: |
+            ⛔ **Acesso Negado**: O comando `/approve` é restrito aos admins do repositório (CODEOWNERS).
+
+            Usuário `${{ github.event.comment.user.login }}` não possui permissão para aprovar.
+          edit-mode: replace
+
+      - name: ⛔ React -1 Unauthorized /approve
+        if: steps.parse.outputs.has_approve == 'true' && steps.parse.outputs.command == 'approve' && steps.admin-check.outputs.access_granted != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            --method POST \
+            "/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content="-1"
+          exit 1
+
+      - name: ⛔ Deny Unapproved /apply
+        if: steps.parse.outputs.command == 'apply' && steps.auth-check.outputs.authorized == 'false'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          body: |
+            ⛔ **Apply Não Autorizado**: Este PR ainda não foi aprovado para execução do `/apply`.
+
+            Um admin (CODEOWNERS) precisa comentar `/approve` para liberar a execução.
+
+            > [!Tip]
+            > Execute `/plan` primeiro para validar suas alterações, e então solicite a aprovação de um admin.
+          edit-mode: replace
+
+      - name: ⛔ React -1 Unapproved /apply
+        if: steps.parse.outputs.command == 'apply' && steps.auth-check.outputs.authorized == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            --method POST \
+            "/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content="-1"
+          exit 1
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Execute /approve — Admins aprovam o PR para liberar o /apply
+  # ─────────────────────────────────────────────────────────────────────────────
+  approve:
+    name: ✅ Approve PR
+    needs: [parse-command]
+    if: >
+      needs.parse-command.outputs.command == 'approve' &&
+      needs.parse-command.outputs.is_admin == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: 🛎️ Checkout Code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: 🏷️ Add apply-approved Label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr edit ${{ needs.parse-command.outputs.pr_number }} --add-label "apply-approved"
+
+      - name: 📝 Post Approval Confirmation
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ needs.parse-command.outputs.pr_number }}
+          body: |
+            ✅ **PR Aprovado** por @${{ github.event.comment.user.login }}
+
+            O `/apply` está agora liberado para execução neste PR.
+
+            > [!Note]
+            > Após um `/apply` com erro ou novo commit, será necessário solicitar um novo `/approve`.
+          edit-mode: replace
+
+      - name: 🚀 React Success
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            --method POST \
+            "/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content="rocket"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Discover environments from the PR changed files or the specified directory
+  # ─────────────────────────────────────────────────────────────────────────────
+  discover:
+    name: 🔍 Discover Environments
+    needs: [parse-command]
+    if: >
+      needs.parse-command.outputs.is_authorized == 'true' &&
+      (needs.parse-command.outputs.command == 'plan' || needs.parse-command.outputs.command == 'apply')
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: 🛎️ Checkout PR Branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.parse-command.outputs.pr_branch }}
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: 🛠️ Build Execution Matrix
+        id: build-matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPECIFIED_DIR: ${{ needs.parse-command.outputs.directory }}
+          PR_NUMBER: ${{ needs.parse-command.outputs.pr_number }}
+        run: |
+          MATRIX="[]"
+
+          if [ -n "$SPECIFIED_DIR" ] && [ "$SPECIFIED_DIR" != "" ]; then
+            # User specified a directory explicitly
+            DIRS="$SPECIFIED_DIR"
+          else
+            # Auto-discover from PR changed files
+            CHANGED_FILES=$(gh pr diff "$PR_NUMBER" --name-only | grep -E '\.(tf|tfvars|tfbkp)$' || true)
+            if [ -z "$CHANGED_FILES" ]; then
+              echo "⚠️ No .tf/.tfvars files changed in this PR"
+              echo "matrix=[]" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            DIRS=$(echo "$CHANGED_FILES" | xargs -n1 dirname | sort -u)
+          fi
+
+          for DIR in $DIRS; do
+            TFVARS="$DIR/terraform.tfvars"
+            if [ ! -f "$TFVARS" ]; then
+              echo "⚠️ No terraform.tfvars found in $DIR, skipping"
+              continue
+            fi
+
+            CLEAN_TFVARS=$(sed -e 's/\r//g' -e 's/#.*//' "$TFVARS")
+            SANITIZED_DIR=$(echo "$DIR" | sed 's/\//-/g')
+            ACCOUNT=$(echo "$CLEAN_TFVARS" | grep -E '^\s*aws_account_id\s*=' | cut -d'=' -f2 | tr -d ' "\n\r' | xargs)
+            REGION=$(echo "$CLEAN_TFVARS" | grep -E '^\s*aws_region\s*=' | cut -d'=' -f2 | tr -d ' "\n\r' | xargs)
+
+            if [[ -z "$ACCOUNT" || -z "$REGION" ]]; then
+              echo "⚠️ Missing aws_account_id or aws_region in $TFVARS, skipping"
+              continue
+            fi
+
+            if [[ ! "$ACCOUNT" =~ ^[0-9]{12}$ ]]; then
+              echo "⚠️ Invalid account format in $DIR: '$ACCOUNT'"
+              continue
+            fi
+
+            if [[ ! "$REGION" =~ ^[a-z]+-[a-z]+-[0-9]+$ ]]; then
+              echo "⚠️ Invalid region format in $DIR: '$REGION'"
+              continue
+            fi
+
+            # Determine priority for ordering
+            if [[ "$DIR" == *"global"* ]]; then
+              PRIORITY=1
+            elif [[ "$DIR" == *"regional"* ]]; then
+              PRIORITY=2
+            elif [[ "$DIR" == *"vpc-scoped"* ]]; then
+              PRIORITY=3
+            elif [[ "$DIR" == *"app/shared"* ]]; then
+              PRIORITY=4
+            elif [[ "$DIR" == *"app/"* ]]; then
+              PRIORITY=5
+            else
+              PRIORITY=6
+            fi
+
+            MATRIX=$(echo "$MATRIX" | jq \
+              --arg acc "$ACCOUNT" \
+              --arg reg "$REGION" \
+              --arg dir "$DIR" \
+              --arg sanitized "$SANITIZED_DIR" \
+              --argjson prio "$PRIORITY" '
+              . + [{
+                account: $acc,
+                region: $reg,
+                directory: $dir,
+                sanitized_dir: $sanitized,
+                priority: $prio
+              }]
+            ')
+          done
+
+          # Sort by priority
+          MATRIX=$(echo "$MATRIX" | jq 'sort_by(.priority)')
+
+          echo "🔹 Discovered environments:"
+          echo "$MATRIX" | jq
+
+          echo "matrix=$(echo -n "$MATRIX" | jq -c)" >> "$GITHUB_OUTPUT"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Execute /plan
+  # ─────────────────────────────────────────────────────────────────────────────
+  plan:
+    name: 📋 Plan - ${{ matrix.env.directory }}
+    needs: [parse-command, discover]
+    if: >
+      needs.parse-command.outputs.command == 'plan' &&
+      needs.discover.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        env: ${{ fromJson(needs.discover.outputs.matrix) }}
+    concurrency:
+      group: tf-${{ matrix.env.account }}-${{ matrix.env.region }}-cmd-${{ matrix.env.sanitized_dir }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: 🛎️ Checkout PR Branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.parse-command.outputs.pr_branch }}
+          token: ${{ github.token }}
+
+      - name: 🔑 AWS Login via OIDC
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: arn:aws:iam::${{ matrix.env.account }}:role/github-oidc
+          role-session-name: GitHubTofu-${{ github.run_id }}
+          role-duration-seconds: 14400
+          aws-region: ${{ matrix.env.region }}
+
+      - name: 🛡️ Get GitHub App Token
+        id: get_token
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2
+        with:
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Setup OpenTofu
+        uses: ./.github/actions/setup-opentofu
+        with:
+          github_token: ${{ steps.get_token.outputs.token }}
+
+      - name: 🔑 Configure git for private modules
+        run: |
+          git config --global url."https://x-access-token:${{ steps.get_token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+
+      - name: 📝 Execute Tofu Plan
+        id: tofu-plan
+        env:
+          TF_VAR_gh_app_id: ${{ secrets.GH_APP_ID }}
+          TF_VAR_gh_app_installation_id: ${{ secrets.GH_APP_INSTALLATION_ID }}
+          TF_VAR_gh_app_private_key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          TF_VAR_argocd_addons_repo_creds_app_id: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_APP_ID }}
+          TF_VAR_argocd_addons_repo_creds_app_installation_id: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_APP_INSTALLATION_ID }}
+          TF_VAR_argocd_addons_repo_creds_private_key: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_PRIVATE_KEY }}
+        run: |
+          set -o pipefail
+          DIR="${{ matrix.env.directory }}"
+
+          echo "📂 Processando: $DIR"
+          cd "$DIR"
+
+          # Initialize (capture output for error reporting)
+          if ! tofu init -input=false -no-color 2>&1 | tee /tmp/init-output.txt; then
+            echo "❌ tofu init falhou" >&2
+            {
+              echo "### 📋 Tofu Plan: \`$DIR\`"
+              echo ""
+              echo "**Status:** ❌ Erro no init"
+              echo "**Executado por:** @${{ github.event.comment.user.login }} via \`/plan\`"
+              echo "**Branch:** \`${{ needs.parse-command.outputs.pr_branch }}\`"
+              echo ""
+              echo "<details><summary>Output do Init</summary>"
+              echo ""
+              echo "\`\`\`hcl"
+              tail -50 /tmp/init-output.txt
+              echo ""
+              echo "\`\`\`"
+              echo ""
+              echo "</details>"
+              echo ""
+              echo "**Execução:** [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            } > /tmp/comment-body.md
+            exit 1
+          fi
+
+          # Validate (capture output for error reporting)
+          if ! tofu validate -no-color 2>&1 | tee /tmp/validate-output.txt; then
+            echo "❌ tofu validate falhou" >&2
+            {
+              echo "### 📋 Tofu Plan: \`$DIR\`"
+              echo ""
+              echo "**Status:** ❌ Erro na validação"
+              echo "**Executado por:** @${{ github.event.comment.user.login }} via \`/plan\`"
+              echo "**Branch:** \`${{ needs.parse-command.outputs.pr_branch }}\`"
+              echo ""
+              echo "<details><summary>Output do Validate</summary>"
+              echo ""
+              echo "\`\`\`hcl"
+              cat /tmp/validate-output.txt
+              echo ""
+              echo "\`\`\`"
+              echo ""
+              echo "</details>"
+              echo ""
+              echo "**Execução:** [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            } > /tmp/comment-body.md
+            exit 1
+          fi
+
+          # Plan (capture exit code without failing the script)
+          PLAN_EXIT=0
+          tofu plan -no-color -input=false -detailed-exitcode 2>&1 | tee /tmp/plan-output.txt || PLAN_EXIT=$?
+
+          # Exit codes: 0=no changes, 1=error, 2=changes present
+          if [ $PLAN_EXIT -eq 1 ]; then
+            PLAN_STATUS="❌ Erro"
+          elif [ $PLAN_EXIT -eq 2 ]; then
+            PLAN_STATUS="⚠️ Alterações detectadas"
+          else
+            PLAN_STATUS="✅ Sem alterações"
+          fi
+
+          # Truncate output if too large (keep tail which has the summary/errors)
+          OUTPUT_FILE="/tmp/plan-output.txt"
+          MAX_CHARS=30000
+          if [ $(wc -c < "$OUTPUT_FILE") -gt $MAX_CHARS ]; then
+            echo "... (output truncado, mostrando apenas o final)" > /tmp/plan-truncated.txt
+            tail -c $MAX_CHARS "$OUTPUT_FILE" >> /tmp/plan-truncated.txt
+            OUTPUT_FILE="/tmp/plan-truncated.txt"
+          fi
+
+          # Build PR comment to file (no heredoc to avoid arg list too long)
+          {
+            echo "### 📋 Tofu Plan: \`$DIR\`"
+            echo ""
+            echo "**Status:** $PLAN_STATUS"
+            echo "**Executado por:** @${{ github.event.comment.user.login }} via \`/plan\`"
+            echo "**Branch:** \`${{ needs.parse-command.outputs.pr_branch }}\`"
+            echo ""
+            echo "<details><summary>Output do Plan</summary>"
+            echo ""
+            echo "\`\`\`hcl"
+            cat "$OUTPUT_FILE"
+            echo ""
+            echo "\`\`\`"
+            echo ""
+            echo "</details>"
+            echo ""
+            echo "**Execução:** [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          } > /tmp/comment-body.md
+
+          # Exit with the plan exit code (1=error fails the step, 2=changes is success)
+          if [ $PLAN_EXIT -eq 1 ]; then
+            exit 1
+          fi
+
+      - name: � Post Plan Comment
+        if: always() && steps.tofu-plan.conclusion != 'cancelled'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ needs.parse-command.outputs.pr_number }}
+          body-path: /tmp/comment-body.md
+          edit-mode: replace
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Execute /apply
+  # ─────────────────────────────────────────────────────────────────────────────
+  apply:
+    name: 🔨 Apply - ${{ matrix.env.directory }}
+    needs: [parse-command, discover]
+    if: >
+      needs.parse-command.outputs.command == 'apply' &&
+      needs.parse-command.outputs.is_authorized == 'true' &&
+      needs.discover.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        env: ${{ fromJson(needs.discover.outputs.matrix) }}
+    concurrency:
+      group: tf-${{ matrix.env.account }}-${{ matrix.env.region }}-cmd-${{ matrix.env.sanitized_dir }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: 🛎️ Checkout PR Branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.parse-command.outputs.pr_branch }}
+          token: ${{ github.token }}
+
+      - name: 🔑 AWS Login via OIDC
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: arn:aws:iam::${{ matrix.env.account }}:role/github-oidc
+          role-session-name: GitHubTofu-${{ github.run_id }}
+          role-duration-seconds: 14400
+          aws-region: ${{ matrix.env.region }}
+
+      - name: 🛡️ Get GitHub App Token
+        id: get_token
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2
+        with:
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.GH_APP_ID }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Setup OpenTofu
+        uses: ./.github/actions/setup-opentofu
+        with:
+          github_token: ${{ steps.get_token.outputs.token }}
+
+      - name: 🔑 Configure git for private modules
+        run: |
+          git config --global url."https://x-access-token:${{ steps.get_token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+
+      - name: 🔨 Execute Tofu Apply
+        id: tofu-apply
+        env:
+          TF_VAR_gh_app_id: ${{ secrets.GH_APP_ID }}
+          TF_VAR_gh_app_installation_id: ${{ secrets.GH_APP_INSTALLATION_ID }}
+          TF_VAR_gh_app_private_key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          TF_VAR_argocd_addons_repo_creds_app_id: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_APP_ID }}
+          TF_VAR_argocd_addons_repo_creds_app_installation_id: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_APP_INSTALLATION_ID }}
+          TF_VAR_argocd_addons_repo_creds_private_key: ${{ secrets.ARGOCD_ADDONS_REPO_CREDS_PRIVATE_KEY }}
+        run: |
+          set -o pipefail
+          DIR="${{ matrix.env.directory }}"
+
+          echo "📂 Aplicando: $DIR"
+          cd "$DIR"
+
+          # Initialize (capture output for error reporting)
+          if ! tofu init -input=false -no-color 2>&1 | tee /tmp/init-output.txt; then
+            echo "❌ tofu init falhou" >&2
+            {
+              echo "### 🔨 Tofu Apply: \`$DIR\`"
+              echo ""
+              echo "**Status:** ❌ Erro no init"
+              echo "**Executado por:** @${{ github.event.comment.user.login }} via \`/apply\`"
+              echo "**Branch:** \`${{ needs.parse-command.outputs.pr_branch }}\`"
+              echo ""
+              echo "<details><summary>Output do Init</summary>"
+              echo ""
+              echo "\`\`\`hcl"
+              tail -50 /tmp/init-output.txt
+              echo ""
+              echo "\`\`\`"
+              echo ""
+              echo "</details>"
+              echo ""
+              echo "**Execução:** [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            } > /tmp/comment-body.md
+            exit 1
+          fi
+
+          # Validate (capture output for error reporting)
+          if ! tofu validate -no-color 2>&1 | tee /tmp/validate-output.txt; then
+            echo "❌ tofu validate falhou" >&2
+            {
+              echo "### 🔨 Tofu Apply: \`$DIR\`"
+              echo ""
+              echo "**Status:** ❌ Erro na validação"
+              echo "**Executado por:** @${{ github.event.comment.user.login }} via \`/apply\`"
+              echo "**Branch:** \`${{ needs.parse-command.outputs.pr_branch }}\`"
+              echo ""
+              echo "<details><summary>Output do Validate</summary>"
+              echo ""
+              echo "\`\`\`hcl"
+              cat /tmp/validate-output.txt
+              echo ""
+              echo "\`\`\`"
+              echo ""
+              echo "</details>"
+              echo ""
+              echo "**Execução:** [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            } > /tmp/comment-body.md
+            exit 1
+          fi
+
+          # Apply (capture exit code without failing the script)
+          APPLY_EXIT=0
+          tofu apply -auto-approve -input=false -no-color 2>&1 | tee /tmp/apply-output.txt || APPLY_EXIT=$?
+
+          if [ $APPLY_EXIT -eq 0 ]; then
+            APPLY_STATUS="✅ Aplicado com sucesso"
+          else
+            APPLY_STATUS="❌ Apply falhou"
+          fi
+
+          # Truncate output if too large (keep tail which has the errors/summary)
+          OUTPUT_FILE="/tmp/apply-output.txt"
+          MAX_CHARS=30000
+          if [ $(wc -c < "$OUTPUT_FILE") -gt $MAX_CHARS ]; then
+            echo "... (output truncado, mostrando apenas o final)" > /tmp/apply-truncated.txt
+            tail -c $MAX_CHARS "$OUTPUT_FILE" >> /tmp/apply-truncated.txt
+            OUTPUT_FILE="/tmp/apply-truncated.txt"
+          fi
+
+          # Build PR comment to file (no heredoc to avoid arg list too long)
+          {
+            echo "### 🔨 Tofu Apply: \`$DIR\`"
+            echo ""
+            echo "**Status:** $APPLY_STATUS"
+            echo "**Executado por:** @${{ github.event.comment.user.login }} via \`/apply\`"
+            echo "**Branch:** \`${{ needs.parse-command.outputs.pr_branch }}\`"
+            echo ""
+            echo "<details><summary>Output do Apply</summary>"
+            echo ""
+            echo "\`\`\`hcl"
+            cat "$OUTPUT_FILE"
+            echo ""
+            echo "\`\`\`"
+            echo ""
+            echo "</details>"
+            echo ""
+            echo "**Execução:** [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          } > /tmp/comment-body.md
+
+          # Exit with the apply exit code so the step fails on error
+          exit $APPLY_EXIT
+
+      - name: � Post Apply Comment
+        if: always() && steps.tofu-apply.conclusion != 'cancelled'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ needs.parse-command.outputs.pr_number }}
+          body-path: /tmp/comment-body.md
+          edit-mode: replace
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Post-apply: runs after ALL matrix apply jobs finish
+  # ─────────────────────────────────────────────────────────────────────────────
+  post-apply:
+    name: 📋 Post Apply Summary
+    needs: [parse-command, apply]
+    if: always() && needs.parse-command.outputs.command == 'apply'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: 🏷️ Remove apply-approved Label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr edit ${{ needs.parse-command.outputs.pr_number }} --remove-label "apply-approved" 2>/dev/null || true
+
+      - name: 🎉 Post Merge Reminder (all succeeded)
+        if: needs.apply.result == 'success'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ needs.parse-command.outputs.pr_number }}
+          body: |
+            🎉 **Todos os applies foram concluídos com sucesso!**
+
+            > [!Important]
+            > **Faça merge deste PR na `main`** para manter o código consistente com a infraestrutura aplicada.
+          edit-mode: replace
+
+      - name: ✅ React Success (all succeeded)
+        if: needs.apply.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            --method POST \
+            "/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content="rocket"
+
+      - name: ❌ Post Failure Summary (some failed)
+        if: needs.apply.result == 'failure'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ needs.parse-command.outputs.pr_number }}
+          body: |
+            ❌ **Um ou mais applies falharam.** A aprovação foi revogada.
+
+            > [!Warning]
+            > Verifique os comentários de erro acima para cada diretório que falhou.
+
+            **Próximos passos:**
+            1. Corrija os erros nos diretórios que falharam
+            2. Faça commit das correções neste PR
+            3. Solicite um novo `/approve` de um admin
+            4. Execute `/apply` novamente
+
+            > [!Tip]
+            > Use `/plan` para validar suas correções antes de solicitar novo `/approve`.
+          edit-mode: replace
+
+      - name: ❌ React Failure (some failed)
+        if: needs.apply.result == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api \
+            -H "Accept: application/vnd.github+json" \
+            --method POST \
+            "/repos/${{ github.repository }}/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content="-1"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Remover aprovação quando há novos commits no PR
+  # ─────────────────────────────────────────────────────────────────────────────
+  revoke-approval-on-push:
+    name: 🔄 Revoke Approval on Push
+    if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: 🏷️ Remove apply-approved Label
+        id: check-label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          HAS_LABEL=$(gh pr view ${{ github.event.pull_request.number }} --json labels -q '.labels[].name' | grep -c "apply-approved" || true)
+          if [ "$HAS_LABEL" -gt 0 ]; then
+            gh pr edit ${{ github.event.pull_request.number }} --remove-label "apply-approved"
+            echo "revoked=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "revoked=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 📝 Post Revoke Comment
+        if: steps.check-label.outputs.revoked == 'true'
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          body: |
+            🔄 **Aprovação revogada**: Novos commits foram detectados neste PR.
+
+            A label `apply-approved` foi removida automaticamente. Um admin deve comentar `/approve` novamente para liberar o `/apply`.
+          edit-mode: replace
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Orientação quando nenhum environment é encontrado
+  # ─────────────────────────────────────────────────────────────────────────────
+  no-environments:
+    name: ⚠️ No Environments Found
+    needs: [parse-command, discover]
+    if: >
+      needs.parse-command.outputs.is_authorized == 'true' &&
+      (needs.parse-command.outputs.command == 'plan' || needs.parse-command.outputs.command == 'apply') &&
+      needs.discover.outputs.matrix == '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: 📝 Post Help Comment
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        with:
+          issue-number: ${{ needs.parse-command.outputs.pr_number }}
+          body: |
+            ⚠️ **Nenhum environment encontrado** para `/${{ needs.parse-command.outputs.command }}`.
+
+            **Uso:**
+            - `/plan` — Executa plan em todos os diretórios alterados neste PR
+            - `/plan infra/aws/<account>/envs/<region>/<env>/<app>` — Plan em diretório específico
+            - `/apply` — Executa apply em todos os diretórios alterados (requer `/approve`)
+            - `/apply infra/aws/<account>/envs/<region>/<env>/<app>` — Apply em diretório específico
+
+            Certifique-se de que o diretório contém um `terraform.tfvars` com `aws_account_id` e `aws_region`.
+          edit-mode: replace
